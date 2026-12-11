@@ -347,4 +347,101 @@ public class PassauMapGenerator : MonoBehaviour
 
         return c1 > 0 && c2 > 0 && c3 > 0;
     }
+
+    public void RefreshBuildingMesh(
+    List<BuildingData> buildingList)
+    {
+        Transform buildingLayer =
+            transform.Find("Buildings");
+
+        if (buildingLayer == null)
+        {
+            Debug.LogWarning(
+                "Buildings layer was not found.");
+            return;
+        }
+
+        MeshFilter filter =
+            buildingLayer.GetComponent<MeshFilter>();
+
+        if (filter == null ||
+            filter.sharedMesh == null)
+            return;
+
+        MeshData filteredMesh = new MeshData();
+
+        foreach (BuildingData building in buildingList)
+        {
+            if (!building.isVisible)
+                continue;
+
+            foreach (BuildingPolygon polygon
+                     in building.polygons)
+            {
+                List<Vector2> points =
+                    polygon.outerRing;
+
+                if (points.Count < 3)
+                    continue;
+
+                List<int> indices =
+                    Triangulate(points);
+
+                if (indices.Count == 0)
+                    continue;
+
+                int offset =
+                    filteredMesh.vertices.Count;
+
+                foreach (Vector2 point in points)
+                {
+                    filteredMesh.vertices.Add(
+                        new Vector3(
+                            point.x,
+                            point.y,
+                            0f
+                        )
+                    );
+                }
+
+                foreach (int index in indices)
+                {
+                    filteredMesh.triangles.Add(
+                        offset + index);
+                }
+            }
+        }
+
+        Mesh mesh = filter.sharedMesh;
+
+        mesh.Clear();
+
+        mesh.indexFormat =
+            IndexFormat.UInt32;
+
+        mesh.SetVertices(
+            filteredMesh.vertices);
+
+        mesh.SetTriangles(
+            filteredMesh.triangles, 0);
+
+        List<Vector2> uv =
+            new List<Vector2>();
+
+        List<Color> colors =
+            new List<Color>();
+
+        foreach (Vector3 vertex
+                 in filteredMesh.vertices)
+        {
+            uv.Add(Vector2.zero);
+            colors.Add(Color.white);
+        }
+
+        mesh.SetUVs(0, uv);
+        mesh.SetColors(colors);
+
+        mesh.RecalculateNormals();
+        mesh.RecalculateBounds();
+    }
 }
