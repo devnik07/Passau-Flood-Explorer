@@ -67,5 +67,5 @@
         "*.sln": "*.csproj",
         "*.slnx": "*.csproj"
     },
-    "dotnet.defaultSolution": "Passau-Flood-Explorer.slnx"
+    "dotnet.defaultSolution": "vr.slnx"
 }
