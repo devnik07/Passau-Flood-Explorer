@@ -3,14 +3,14 @@
 Input  (tools/data/raw/, see README.md for the download):
     lod2/   CityGML building tiles    (2 x 2 km)
     dgm1/   terrain GeoTIFF tiles     (1 x 1 km, 1 m grid)
-    dop40/  aerial photo tiles        (1 x 1 km, 0.4 m pixels)
+    dop20/  aerial photo tiles        (1 x 1 km, 0.2 m pixels)
     plus the dashboard's OpenStreetMap export, used only to look up OSM IDs.
 
 Output (tools/data/processed/):
     buildings.bytes      chunk meshes, binary layout see write_chunks()
     buildings.json       one record per building
-    terrain.raw          16 bit heightmap for Unity's "Import Raw"
-    ground.jpg           aerial photo, colours adjustable below
+    terrain_<tile>.raw   16 bit heightmaps for Unity's "Import Raw", 2 x 2 km each
+    ground_<tile>.jpg    matching aerial photos, colours adjustable below
     import_settings.txt  numbers to type into Unity
 
 Coordinates: Unity X = easting - ORIGIN_E, Z = northing - ORIGIN_N (EPSG:25832),
@@ -44,10 +44,11 @@ NORTH_KM = (5388, 5392)
 
 BASE_HEIGHT = 290.0        # metres above sea level at Unity Y = 0
 CHUNK_SIZE = 256.0         # edge length of a building chunk in metres
-HEIGHTMAP_SIZE = 4097      # Unity needs 2^n + 1
-PHOTO_SIZE = 8192          # pixels, both directions
-PHOTO_SATURATION = 1.0    # 0 = grey, 1 = original colours
-PHOTO_LIGHTEN = 0.0       # 0 = original, 1 = completely white
+TERRAIN_KM = 2             # edge length of one Unity terrain in kilometres
+HEIGHTMAP_SIZE = 2049      # samples per terrain and direction, Unity needs 2^n + 1
+PHOTO_SIZE = 8192          # pixels per terrain and direction
+PHOTO_SATURATION = 1.0     # 0 = grey, 1 = original colours
+PHOTO_LIGHTEN = 0.0        # 0 = original, 1 = completely white
 OSM_MIN_OVERLAP = 0.5      # overlap relative to the smaller of the two outlines
 
 TOOLS = Path(__file__).resolve().parent
@@ -59,6 +60,9 @@ WEST, EAST = EAST_KM[0] * 1000, EAST_KM[1] * 1000
 SOUTH, NORTH = NORTH_KM[0] * 1000, NORTH_KM[1] * 1000
 WIDTH, LENGTH = EAST - WEST, NORTH - SOUTH
 ORIGIN_E, ORIGIN_N = (WEST + EAST) / 2, (SOUTH + NORTH) / 2
+
+# South-west corners of the Unity terrains in kilometres, named like the LoD2 tiles.
+TERRAIN_TILES = [(e, n) for n in range(*NORTH_KM, TERRAIN_KM) for e in range(*EAST_KM, TERRAIN_KM)]
 
 # Names from the official AdV code list BuildingFunctionTypeAdV.xml. 31001_2465 was
 # removed from the current list in 2020 but still occurs in the data.
@@ -120,7 +124,7 @@ def input_files():
     files = {
         "lod2": [RAW / "lod2" / f"{e}_{n}.gml" for e, n in km if e % 2 == 0 and n % 2 == 0],
         "dgm1": [RAW / "dgm1" / f"{e}_{n}.tif" for e, n in km],
-        "dop40": [RAW / "dop40" / f"32{e}_{n}.tif" for e, n in km],
+        "dop20": [RAW / "dop20" / f"32{e}_{n}.tif" for e, n in km],
     }
     missing = [p for paths in files.values() for p in paths if not p.exists()]
     if not OSM_FILE.exists():
@@ -162,31 +166,45 @@ class Terrain:
                 + (g[r0 + 1, c0] * (1 - fc) + g[r0 + 1, c0 + 1] * fc) * fr)
 
 
-def write_heightmap(terrain):
-    """Write terrain.raw (little-endian uint16, first row = south) and return its height range."""
-    eastings = np.linspace(WEST, EAST, HEIGHTMAP_SIZE)
-    northings = np.linspace(SOUTH, NORTH, HEIGHTMAP_SIZE)
-    heights = np.stack([terrain.height(eastings, np.full_like(eastings, n)) for n in northings])
-    low, high = float(np.floor(heights.min())), float(np.ceil(heights.max()))
-    np.round((heights - low) / (high - low) * 65535).astype("<u2").tofile(OUT / "terrain.raw")
+def write_heightmaps(terrain):
+    """Write terrain_<tile>.raw (little-endian uint16, first row = south).
+
+    All tiles share one height range and the samples on common edges, so they fit
+    together without gaps. Returns the height range.
+    """
+    size = TERRAIN_KM * 1000
+    tiles = {}
+    for e, n in TERRAIN_TILES:
+        eastings = np.linspace(e * 1000, e * 1000 + size, HEIGHTMAP_SIZE)
+        northings = np.linspace(n * 1000, n * 1000 + size, HEIGHTMAP_SIZE)
+        tiles[e, n] = np.stack([terrain.height(eastings, np.full_like(eastings, y))
+                                for y in northings])
+    low = float(np.floor(min(h.min() for h in tiles.values())))
+    high = float(np.ceil(max(h.max() for h in tiles.values())))
+    for (e, n), heights in tiles.items():
+        values = np.round((heights - low) / (high - low) * 65535).astype("<u2")
+        values.tofile(OUT / f"terrain_{e}_{n}.raw")
     return low, high
 
 
 # --- Aerial photo ------------------------------------------------------------
 
-def write_photo(paths):
-    size = 2500  # pixels per tile
-    mosaic = np.zeros((LENGTH // 1000 * size, WIDTH // 1000 * size, 3), dtype=np.uint8)
-    for path in paths:
-        with rasterio.open(path) as src:
-            row = round((NORTH - src.bounds.top) / 1000) * size
-            col = round((src.bounds.left - WEST) / 1000) * size
-            mosaic[row:row + size, col:col + size] = np.moveaxis(src.read([1, 2, 3]), 0, -1)
-    image = Image.fromarray(mosaic).resize((PHOTO_SIZE, PHOTO_SIZE), Image.Resampling.LANCZOS)
-    del mosaic
-    image = Image.blend(image.convert("L").convert("RGB"), image, PHOTO_SATURATION)
-    image = Image.blend(image, Image.new("RGB", image.size, "white"), PHOTO_LIGHTEN)
-    image.save(OUT / "ground.jpg", quality=90)
+def write_photos():
+    """Write ground_<tile>.jpg, one photo per terrain."""
+    size = 5000  # pixels per source tile
+    for e, n in TERRAIN_TILES:
+        mosaic = np.zeros((TERRAIN_KM * size, TERRAIN_KM * size, 3), dtype=np.uint8)
+        for i in range(TERRAIN_KM):
+            for j in range(TERRAIN_KM):
+                with rasterio.open(RAW / "dop20" / f"32{e + i}_{n + j}.tif") as src:
+                    row, col = (TERRAIN_KM - 1 - j) * size, i * size
+                    mosaic[row:row + size, col:col + size] = np.moveaxis(src.read([1, 2, 3]), 0, -1)
+        image = Image.fromarray(mosaic).resize((PHOTO_SIZE, PHOTO_SIZE), Image.Resampling.LANCZOS)
+        if PHOTO_SATURATION != 1:
+            image = Image.blend(image.convert("L").convert("RGB"), image, PHOTO_SATURATION)
+        if PHOTO_LIGHTEN != 0:
+            image = Image.blend(image, Image.new("RGB", image.size, "white"), PHOTO_LIGHTEN)
+        image.save(OUT / f"ground_{e}_{n}.jpg", quality=90)
 
 
 # --- Buildings ---------------------------------------------------------------
@@ -405,6 +423,7 @@ def free_spot(target, tree, footprints, clearance=6.0):
 def write_settings(terrain, low, high, buildings, osm_outlines):
     footprints = [b["footprint"] for b in buildings]
     tree = STRtree(footprints)
+    size = TERRAIN_KM * 1000
     places = {
         "Cathedral (Dom St. Stephan)": osm_outlines["way/24771505"].centroid,
         "Old customs house / town hall": osm_outlines["way/113618777"].centroid,
@@ -412,16 +431,18 @@ def write_settings(terrain, low, high, buildings, osm_outlines):
     }
     lines = [
         "Numbers for Unity (1 unit = 1 metre)", "",
-        "TERRAIN: Terrain Settings > Import Raw... > terrain.raw",
+        "FOR EVERY TERRAIN: Terrain Settings > Import Raw... > terrain_<tile>.raw",
         "  Depth               Bit 16",
         f"  Resolution          {HEIGHTMAP_SIZE}",
         "  Byte Order          Windows",
         "  Flip Vertically     off",
-        f"  Terrain Size        X {WIDTH}   Y {high - low:g}   Z {LENGTH}",
-        f"  Transform Position  X {WEST - ORIGIN_E:g}   Y {low - BASE_HEIGHT:g}   Z {SOUTH - ORIGIN_N:g}",
-        "", "TERRAIN LAYER: ground.jpg",
-        f"  Tiling Size         X {WIDTH}   Y {LENGTH}",
+        f"  Terrain Size        X {size}   Y {high - low:g}   Z {size}",
+        "", "FOR EVERY TERRAIN LAYER: ground_<tile>.jpg",
+        f"  Tiling Size         X {size}   Y {size}",
         "  Tiling Offset       X 0   Y 0",
+        "", "TRANSFORM POSITIONS of the terrains",
+        *(f"  {e}_{n}            X {e * 1000 - ORIGIN_E:5g}   Y {low - BASE_HEIGHT:g}"
+          f"   Z {n * 1000 - ORIGIN_N:5g}" for e, n in TERRAIN_TILES),
         "", "START POSITIONS for the XR Origin (Y is the ground height)",
     ]
     for name, target in places.items():
@@ -459,9 +480,9 @@ def main():
 
     print("Terrain ...")
     terrain = Terrain(files["dgm1"])
-    low, high = write_heightmap(terrain)
-    print("Aerial photo ...")
-    write_photo(files["dop40"])
+    low, high = write_heightmaps(terrain)
+    print("Aerial photos ...")
+    write_photos()
     print("Buildings ...")
     buildings = read_buildings(files["lod2"], stats)
     print("OpenStreetMap IDs ...")

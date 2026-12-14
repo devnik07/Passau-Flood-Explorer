@@ -117,5 +117,5 @@ InitTestScene*.unity*
 # Data
 /tools/data/processed/*
 /tools/data/raw/dgm1/*
-/tools/data/raw/dop40/*
+/tools/data/raw/dop20/*
 /tools/data/raw/lod2/*
