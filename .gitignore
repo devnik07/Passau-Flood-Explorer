@@ -110,3 +110,12 @@ InitTestScene*.unity*
 
 # LaTeX build files
 /specification_sheet/build/
+
+# Python venv
+/*/.venv
+
+# Data
+/tools/data/processed/*
+/tools/data/raw/dgm1/*
+/tools/data/raw/dop20/*
+/tools/data/raw/lod2/*
